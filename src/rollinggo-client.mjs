@@ -69,20 +69,20 @@ const PLACE_TYPE_MAP = {
 };
 
 export function isRollingGoHotelId(value) {
-  return typeof value === "string" && /^rg[:_]\d+$/i.test(value.trim());
+  return typeof value === "string" && /^rg[-:_]\d+$/i.test(value.trim());
 }
 
 export function parseRollingGoHotelId(value) {
   if (typeof value === "number" && Number.isInteger(value) && value > 0) {
-    return { numericId: value, prefixedId: `rg:${value}` };
+    return { numericId: value, prefixedId: `rg-${value}` };
   }
   const raw = String(value ?? "").trim();
   if (!raw) return null;
-  const match = raw.match(/^(?:rg[:_])?(\d+)$/i);
+  const match = raw.match(/^(?:rg[-:_])?(\d+)$/i);
   if (!match) return null;
   const numericId = Number.parseInt(match[1], 10);
   if (!Number.isSafeInteger(numericId) || numericId <= 0) return null;
-  return { numericId, prefixedId: `rg:${numericId}` };
+  return { numericId, prefixedId: `rg-${numericId}` };
 }
 
 export function normalizeRollingGoLanguage(lang) {
@@ -375,7 +375,7 @@ export function sanitizePriceConfirmPayload(raw, fxRates = FALLBACK_TO_CNY) {
     message: String(raw?.message || "").trim() || null,
     reference_no: referenceNo,
     valid_minutes: referenceNo ? 30 : 0,
-    hotel_id: details?.hotelID ? `rg:${details.hotelID}` : null,
+    hotel_id: details?.hotelID ? `rg-${details.hotelID}` : null,
     hotel_name: firstHotel?.hotelName || null,
     room_name: firstHotel?.roomNameCn || firstHotel?.roomName || null,
     room_name_en: firstHotel?.roomName || null,

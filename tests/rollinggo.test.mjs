@@ -15,10 +15,11 @@ import {
   searchGlobalHotels,
 } from "../src/tools/rollinggo.mjs";
 
-test("parseRollingGoHotelId normalizes rg: prefixed and numeric hotel IDs", () => {
-  assert.deepEqual(parseRollingGoHotelId("rg:537"), { numericId: 537, prefixedId: "rg:537" });
-  assert.deepEqual(parseRollingGoHotelId("RG_2321793"), { numericId: 2321793, prefixedId: "rg:2321793" });
-  assert.deepEqual(parseRollingGoHotelId(123640), { numericId: 123640, prefixedId: "rg:123640" });
+test("parseRollingGoHotelId normalizes rg- prefixed, legacy rg:/rg_ and numeric hotel IDs", () => {
+  assert.deepEqual(parseRollingGoHotelId("rg-537"), { numericId: 537, prefixedId: "rg-537" });
+  assert.deepEqual(parseRollingGoHotelId("rg:537"), { numericId: 537, prefixedId: "rg-537" });
+  assert.deepEqual(parseRollingGoHotelId("RG_2321793"), { numericId: 2321793, prefixedId: "rg-2321793" });
+  assert.deepEqual(parseRollingGoHotelId(123640), { numericId: 123640, prefixedId: "rg-123640" });
   assert.equal(parseRollingGoHotelId("abc"), null);
   assert.equal(parseRollingGoHotelId(""), null);
 });
@@ -103,7 +104,7 @@ test("sanitizePriceConfirmPayload parses nested priceDetailsInfo and strips plat
   const clean = sanitizePriceConfirmPayload(raw, { CNY: 1, USD: 7.2 });
   assert.equal(clean.success, true);
   assert.equal(clean.reference_no, "19585452719");
-  assert.equal(clean.hotel_id, "rg:537");
+  assert.equal(clean.hotel_id, "rg-537");
   assert.equal(clean.total_price, 193.71);
   assert.equal(clean.currency, "USD");
   assert.ok(clean.total_cny > 1300);
@@ -127,7 +128,7 @@ test("ensureBookingUrlAttribution preserves or appends utm_source=SYC3640", () =
   assert.ok(built.includes("checkInDate=2026-12-25"));
 });
 
-test("quoteGlobalHotelRate automatically populates occupancyDetails[].roomNum and handoff defaults to redirect_url", async () => {
+test("quoteGlobalHotelRate automatically populates occupancyDetails[].roomNum and handoff defaults to bitvoya_native", async () => {
   let capturedConfirmArgs = null;
   const mockClient = {
     getNode: () => "ai",
@@ -173,11 +174,12 @@ test("quoteGlobalHotelRate automatically populates occupancyDetails[].roomNum an
   const handoffRes = await createGlobalBookingHandoff(
     mockClient,
     { rollingGo: { bookingMode: "redirect_url" } },
-    { hotel_id: "rg:537", checkin: "2026-12-25", checkout: "2026-12-26", reference_no: "REF_999" }
+    { hotel_id: "rg-537", checkin: "2026-12-25", checkout: "2026-12-26", reference_no: "REF_999" }
   );
   assert.equal(handoffRes.status, "ok");
-  assert.equal(handoffRes.data.mode, "redirect_url");
-  assert.ok(handoffRes.data.checkout_url.includes("utm_source=SYC3640"));
+  assert.equal(handoffRes.data.mode, "bitvoya_native");
+  assert.ok(handoffRes.data.checkout_url.startsWith("https://www.bitvoya.com/hotel/rg-537"));
+  assert.ok(!handoffRes.data.checkout_url.includes("rollinggo.ai"));
 });
 
 test("RollingGo tools enforce discovery scopes cleanly for concierge and partner agents", () => {
@@ -254,9 +256,81 @@ test("createRollingGoClient retries once after refreshing token on 401", async (
   });
   assert.equal(searchRes.status, "ok");
   assert.equal(tokenCallCount, 2);
-  assert.equal(searchRes.data.results[0].hotel_id, "rg:2321793");
+  assert.equal(searchRes.data.results[0].hotel_id, "rg-2321793");
   assert.equal(searchRes.data.results[0].price.nightly_cny, 860);
+  assert.ok(searchRes.data.results[0].hotel_url.startsWith("https://www.bitvoya.com/hotel/rg-2321793"));
+  assert.ok(!searchRes.data.results[0].booking_url.includes("rollinggo.ai"));
 
   const detailMissing = await getGlobalHotelDetail(client, {});
   assert.equal(detailMissing.status, "not_found");
+});
+
+test("searchGlobalHotels filters distant 33km POI outliers and relaxes strict budget cap when needed", async () => {
+  const calls = [];
+  const mockClient = {
+    getNode: () => "ai",
+    getFxRatesToCny: async () => ({ CNY: 1, USD: 7.2 }),
+    searchHotels: async (args) => {
+      calls.push(args);
+      if (args.hotelTags?.maxPricePerNight) {
+        // Simulates upstream returning a single 33km airport hotel when maxPricePerNight=600 on Bund
+        return {
+          node: "ai",
+          isError: false,
+          raw: {
+            success: true,
+            hotelInformationList: [
+              {
+                hotelId: 123640,
+                name: "上海大众空港宾馆",
+                distanceInMeters: 33100,
+                price: { hasPrice: true, lowestPrice: 558, currency: "CNY" },
+              },
+            ],
+          },
+        };
+      }
+      // Relaxed query without maxPricePerNight returns real nearby Bund hotels
+      return {
+        node: "ai",
+        isError: false,
+        raw: {
+          success: true,
+          hotelInformationList: [
+            {
+              hotelId: 5001,
+              name: "上海裕景大饭店",
+              distanceInMeters: 760,
+              price: { hasPrice: true, lowestPrice: 612, currency: "CNY" },
+            },
+            {
+              hotelId: 5002,
+              name: "上海外滩东方商旅酒店",
+              distanceInMeters: 920,
+              price: { hasPrice: true, lowestPrice: 780, currency: "CNY" },
+            },
+          ],
+        },
+      };
+    },
+  };
+
+  const res = await searchGlobalHotels(mockClient, {
+    place: "上海外滩",
+    place_type: "point_of_interest",
+    max_price_per_night: 600,
+    language: "zh-CN",
+    currency: "CNY",
+  });
+
+  assert.equal(calls.length, 2);
+  assert.equal(res.status, "ok");
+  assert.equal(res.data.budget_relaxed, true);
+  assert.equal(res.data.within_budget_count, 0);
+  assert.equal(res.data.results.length, 2);
+  assert.equal(res.data.results[0].hotel_id, "rg-5001");
+  assert.equal(res.data.results[0].price.within_budget, false);
+  assert.ok(res.data.results.every((h) => h.distance_meters <= 8000));
+  assert.ok(res.data.results.every((h) => h.hotel_url.startsWith("https://www.bitvoya.com/hotel/rg-")));
+  assert.ok(res.summary.includes("600"));
 });

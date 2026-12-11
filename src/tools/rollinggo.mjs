@@ -3,7 +3,6 @@ import {
   compactRoomRatePlans,
   computeNights,
   convertAmountToCny,
-  ensureBookingUrlAttribution,
   normalizeRollingGoCurrency,
   normalizeRollingGoLanguage,
   normalizeRollingGoPlaceType,
@@ -11,6 +10,16 @@ import {
   sanitizePriceConfirmPayload,
   stripHtmlTags,
 } from "../rollinggo-client.mjs";
+
+const BITVOYA_WEB_BASE = (process.env.BITVOYA_WEB_BASE_URL || "https://www.bitvoya.com").replace(/\/+$/, "");
+
+const POI_PLACE_TYPES = new Set([
+  "airport",
+  "point_of_interest",
+  "train_station",
+  "subway_station",
+  "detailed address",
+]);
 
 function tomorrowIso() {
   return new Date(Date.now() + 86_400_000).toISOString().slice(0, 10);
@@ -22,7 +31,18 @@ function addDaysIso(dateIso, days) {
   return new Date(ts + days * 86_400_000).toISOString().slice(0, 10);
 }
 
-function normalizeSearchHotel(hotel, { node, clientId, checkin, checkout, adults, fxRates }) {
+export function buildBitvoyaGlobalHotelUrl({ hotelId, checkin, checkout, adults, roomCount } = {}) {
+  const parsed = parseRollingGoHotelId(hotelId);
+  if (!parsed) return null;
+  const url = new URL(`${BITVOYA_WEB_BASE}/hotel/rg-${parsed.numericId}`);
+  if (checkin) url.searchParams.set("checkin", checkin);
+  if (checkout) url.searchParams.set("checkout", checkout);
+  if (adults) url.searchParams.set("adults", String(adults));
+  if (roomCount && roomCount > 1) url.searchParams.set("rooms", String(roomCount));
+  return url.toString();
+}
+
+function normalizeSearchHotel(hotel, { checkin, checkout, adults, fxRates, maxPriceCny }) {
   const parsedId = parseRollingGoHotelId(hotel?.hotelId);
   if (!parsedId) return null;
   const priceObj = hotel?.price && typeof hotel.price === "object" ? hotel.price : {};
@@ -30,10 +50,17 @@ function normalizeSearchHotel(hotel, { node, clientId, checkin, checkout, adults
   const lowestPrice = hasPrice ? Math.round(Number(priceObj.lowestPrice) * 100) / 100 : null;
   const currency = String(priceObj.currency || "USD").trim().toUpperCase();
   const nightlyCny = hasPrice ? convertAmountToCny(lowestPrice, currency, fxRates) : null;
+  const bitvoyaUrl = buildBitvoyaGlobalHotelUrl({
+    hotelId: parsedId.numericId,
+    checkin,
+    checkout,
+    adults,
+    roomCount: 1,
+  });
 
   return {
-    hotel_id: parsedId.prefixedId,
-    provider: "rollinggo",
+    hotel_id: `rg-${parsedId.numericId}`,
+    provider: "global",
     provider_hotel_id: parsedId.numericId,
     hotel_name: String(hotel?.name || hotel?.nameEn || "").trim(),
     hotel_name_en: String(hotel?.nameEn || hotel?.name || "").trim() || null,
@@ -60,24 +87,29 @@ function normalizeSearchHotel(hotel, { node, clientId, checkin, checkout, adults
       nightly_price: lowestPrice,
       currency,
       nightly_cny: nightlyCny,
-      message: priceObj.message || null,
+      ...(typeof maxPriceCny === "number" && maxPriceCny > 0 && nightlyCny !== null
+        ? { within_budget: nightlyCny <= maxPriceCny }
+        : {}),
     },
-    booking_url: ensureBookingUrlAttribution(hotel?.bookingUrl, {
-      hotelId: parsedId.numericId,
-      node,
-      checkin,
-      checkout,
-      adults,
-      roomCount: 1,
-      clientId,
-    }),
+    hotel_url: bitvoyaUrl,
+    booking_url: bitvoyaUrl,
   };
+}
+
+function filterNearbyHotels(hotels, { isPoi, maxDistanceMeters }) {
+  if (!isPoi) return hotels;
+  const ceiling = Math.max(Math.round(maxDistanceMeters * 1.6), 8000);
+  const within = hotels.filter(
+    (h) => h.distance_meters === null || h.distance_meters <= ceiling
+  );
+  return within;
 }
 
 export async function searchGlobalHotels(rgClient, args = {}) {
   const place = String(args.place || args.query || "").trim();
   const originQuery = String(args.origin_query || args.query || place).trim();
   const placeType = normalizeRollingGoPlaceType(args.place_type || "city");
+  const isPoi = POI_PLACE_TYPES.has(placeType);
   const checkin = args.checkin ? String(args.checkin).trim() : null;
   const checkout = args.checkout ? String(args.checkout).trim() : null;
   const stayNights = checkin && checkout ? computeNights(checkin, checkout) : Number(args.stay_nights) || 1;
@@ -85,113 +117,186 @@ export async function searchGlobalHotels(rgClient, args = {}) {
   const size = Math.max(1, Math.min(10, Number(args.limit) || 6));
   const language = normalizeRollingGoLanguage(args.language || "en");
   const currency = normalizeRollingGoCurrency(args.currency, language === "ZH" ? "CNY" : "USD");
+  const maxPriceCny =
+    Number.isFinite(Number(args.max_price_per_night)) && Number(args.max_price_per_night) > 0
+      ? Number(args.max_price_per_night)
+      : null;
+  const requestedDistance =
+    Number.isFinite(Number(args.distance_in_meter)) && Number(args.distance_in_meter) > 0
+      ? Math.round(Number(args.distance_in_meter))
+      : isPoi
+        ? 5000
+        : null;
 
-  const upstreamArgs = {
-    originQuery,
-    place,
-    placeType,
-    size,
-    localeParam: { language, currency },
-    ...(args.next_page_token ? { nextPageToken: String(args.next_page_token) } : {}),
+  const buildUpstreamArgs = ({ includeMaxPrice }) => {
+    const payload = {
+      originQuery,
+      place,
+      placeType,
+      size: Math.min(10, Math.max(size, 6)),
+      localeParam: { language, currency },
+      ...(args.next_page_token ? { nextPageToken: String(args.next_page_token) } : {}),
+    };
+
+    if (checkin || args.adult_num || args.adults || args.stay_nights) {
+      payload.checkInParam = {
+        checkInDate: checkin || tomorrowIso(),
+        stayNights: Math.max(1, Math.min(28, stayNights)),
+        adultCount: adults,
+      };
+    }
+
+    const filterOptions = {};
+    if (requestedDistance) {
+      filterOptions.distanceInMeter = requestedDistance;
+    }
+    if (Array.isArray(args.star_ratings) && args.star_ratings.length > 0) {
+      filterOptions.starRatings = args.star_ratings;
+    }
+    if (Object.keys(filterOptions).length > 0) {
+      payload.filterOptions = filterOptions;
+    }
+
+    const hotelTags = {};
+    if (Array.isArray(args.required_tags) && args.required_tags.length > 0) {
+      hotelTags.requiredTags = args.required_tags;
+    }
+    if (Array.isArray(args.preferred_brands) && args.preferred_brands.length > 0) {
+      hotelTags.preferredBrands = args.preferred_brands;
+    }
+    if (includeMaxPrice && maxPriceCny !== null) {
+      hotelTags.maxPricePerNight = maxPriceCny;
+    }
+    if (Object.keys(hotelTags).length > 0) {
+      payload.hotelTags = hotelTags;
+    }
+    return payload;
   };
 
-  if (checkin || args.adult_num || args.adults || args.stay_nights) {
-    upstreamArgs.checkInParam = {
-      checkInDate: checkin || tomorrowIso(),
-      stayNights: Math.max(1, Math.min(28, stayNights)),
-      adultCount: adults,
-    };
-  }
-
-  const filterOptions = {};
-  if (Number.isFinite(Number(args.distance_in_meter)) && Number(args.distance_in_meter) > 0) {
-    filterOptions.distanceInMeter = Math.round(Number(args.distance_in_meter));
-  }
-  if (Array.isArray(args.star_ratings) && args.star_ratings.length > 0) {
-    filterOptions.starRatings = args.star_ratings;
-  }
-  if (Object.keys(filterOptions).length > 0) {
-    upstreamArgs.filterOptions = filterOptions;
-  }
-
-  const hotelTags = {};
-  if (Array.isArray(args.required_tags) && args.required_tags.length > 0) {
-    hotelTags.requiredTags = args.required_tags;
-  }
-  if (Array.isArray(args.preferred_brands) && args.preferred_brands.length > 0) {
-    hotelTags.preferredBrands = args.preferred_brands;
-  }
-  if (Number.isFinite(Number(args.max_price_per_night)) && Number(args.max_price_per_night) > 0) {
-    hotelTags.maxPricePerNight = Number(args.max_price_per_night);
-  }
-  if (Object.keys(hotelTags).length > 0) {
-    upstreamArgs.hotelTags = hotelTags;
-  }
+  const primaryArgs = buildUpstreamArgs({ includeMaxPrice: Boolean(maxPriceCny) });
+  const effectiveCheckin = primaryArgs.checkInParam?.checkInDate || null;
+  const effectiveCheckout =
+    checkout || (effectiveCheckin ? addDaysIso(effectiveCheckin, stayNights) : null);
 
   const [{ raw, isError, node }, fxRates] = await Promise.all([
-    rgClient.searchHotels(upstreamArgs),
+    rgClient.searchHotels(primaryArgs),
     rgClient.getFxRatesToCny(),
   ]);
 
-  if (isError || !raw || raw.success === false) {
+  const mapRaw = (rawPayload) => {
+    const mapped = (Array.isArray(rawPayload?.hotelInformationList) ? rawPayload.hotelInformationList : [])
+      .map((h) =>
+        normalizeSearchHotel(h, {
+          checkin: effectiveCheckin,
+          checkout: effectiveCheckout,
+          adults,
+          fxRates,
+          maxPriceCny,
+        })
+      )
+      .filter(Boolean);
+    return filterNearbyHotels(mapped, {
+      isPoi,
+      maxDistanceMeters: requestedDistance || 5000,
+    });
+  };
+
+  let hotels = !isError && raw && raw.success !== false ? mapRaw(raw) : [];
+  let budgetRelaxed = false;
+  let nextPageToken = raw?.nextPageToken || null;
+
+  // Smart budget fallback: if upstream strict maxPricePerNight returned < 2 nearby hotels
+  // (e.g. Bund hotels start at ¥612 while user asked for ¥600), re-query without the hard cap,
+  // keep nearby results sorted by price ascending, and transparently inform the agent/traveler.
+  if (maxPriceCny !== null && hotels.length < 2) {
+    try {
+      const relaxedRes = await rgClient.searchHotels(buildUpstreamArgs({ includeMaxPrice: false }));
+      if (!relaxedRes.isError && relaxedRes.raw && relaxedRes.raw.success !== false) {
+        const relaxedHotels = mapRaw(relaxedRes.raw);
+        if (relaxedHotels.length > hotels.length) {
+          const seen = new Set(hotels.map((h) => h.hotel_id));
+          const extras = relaxedHotels
+            .filter((h) => !seen.has(h.hotel_id))
+            .sort(
+              (a, b) =>
+                (a.price.nightly_cny ?? Number.POSITIVE_INFINITY) -
+                (b.price.nightly_cny ?? Number.POSITIVE_INFINITY)
+            );
+          hotels = [...hotels, ...extras];
+          budgetRelaxed = true;
+          nextPageToken = relaxedRes.raw.nextPageToken || nextPageToken;
+        }
+      }
+    } catch {
+      // Keep whatever primary returned
+    }
+  }
+
+  if (maxPriceCny !== null) {
+    hotels.sort((a, b) => {
+      const aIn = a.price.within_budget ? 0 : 1;
+      const bIn = b.price.within_budget ? 0 : 1;
+      if (aIn !== bIn) return aIn - bIn;
+      return (a.price.nightly_cny ?? Number.POSITIVE_INFINITY) - (b.price.nightly_cny ?? Number.POSITIVE_INFINITY);
+    });
+  }
+
+  hotels = hotels.slice(0, size);
+
+  if (hotels.length === 0) {
     return buildAgenticToolResult({
       tool: "search_global_hotels",
       status: "not_found",
       intent: "global_hotel_search",
-      summary: raw?.message || `Global hotel search found no results for "${place}".`,
-      warnings: [raw?.message || "RollingGo global search returned no results."],
+      summary: `No nearby hotels matched "${place}"${maxPriceCny ? ` within ¥${maxPriceCny}/night` : ""}.`,
+      warnings: [raw?.message || "No nearby global hotel candidates found."],
       data: {
-        provider: "rollinggo",
-        query: { place, place_type: placeType, checkin, checkout, adults, language, currency },
+        provider: "global",
+        query: { place, place_type: placeType, checkin: effectiveCheckin, checkout: effectiveCheckout, adults, language, currency, max_price_per_night: maxPriceCny },
+        budget_relaxed: budgetRelaxed,
         results: [],
       },
     });
   }
 
-  const effectiveCheckin = upstreamArgs.checkInParam?.checkInDate || null;
-  const effectiveCheckout =
-    checkout || (effectiveCheckin ? addDaysIso(effectiveCheckin, stayNights) : null);
+  const inBudgetCount = maxPriceCny !== null ? hotels.filter((h) => h.price.within_budget).length : hotels.length;
+  const lowestPriceCny = hotels.reduce(
+    (min, h) => (h.price.nightly_cny && h.price.nightly_cny < min ? h.price.nightly_cny : min),
+    Number.POSITIVE_INFINITY
+  );
 
-  const hotels = (Array.isArray(raw.hotelInformationList) ? raw.hotelInformationList : [])
-    .map((h) =>
-      normalizeSearchHotel(h, {
-        node,
-        clientId: rgClient.getClientId(),
-        checkin: effectiveCheckin,
-        checkout: effectiveCheckout,
-        adults,
-        fxRates,
-      })
-    )
-    .filter(Boolean);
+  let summary;
+  if (budgetRelaxed && inBudgetCount === 0 && Number.isFinite(lowestPriceCny)) {
+    summary = `No nearby hotels under ¥${maxPriceCny}/night were found near "${place}"; showing ${hotels.length} closest lowest-priced nearby hotel(s) starting from ¥${Math.round(lowestPriceCny)}/night.`;
+  } else if (budgetRelaxed && inBudgetCount > 0) {
+    summary = `Found ${inBudgetCount} hotel(s) under ¥${maxPriceCny}/night near "${place}", plus ${hotels.length - inBudgetCount} closest nearby alternative(s).`;
+  } else {
+    summary = `Found ${hotels.length} global hotel(s) near "${place}". Guests view full photos, rooms, and book directly on Bitvoya (hotel_url).`;
+  }
 
   return buildAgenticToolResult({
     tool: "search_global_hotels",
-    status: hotels.length > 0 ? "ok" : "not_found",
+    status: "ok",
     intent: "global_hotel_search",
-    summary:
-      hotels.length > 0
-        ? `Found ${hotels.length} global partner hotel(s) near "${place}". These are standard global inventory without Bitvoya luxury member perks; use get_global_hotel_detail for live room plans.`
-        : `No global partner hotels matched "${place}".`,
+    summary,
     entity_refs: buildEntityRefs({
       hotel_ids: hotels.map((h) => h.hotel_id),
     }),
-    recommended_next_tools:
-      hotels.length > 0
-        ? [
-            buildNextTool(
-              "get_global_hotel_detail",
-              "Fetch live compacted room rate plans, room facilities, and hotel static details for a selected rg:<id> hotel.",
-              ["hotel_id", "checkin", "checkout"]
-            ),
-          ]
-        : [],
+    recommended_next_tools: [
+      buildNextTool(
+        "get_global_hotel_detail",
+        "Fetch full hotel photos, facilities, and compacted live room plans for a selected rg-<id> hotel.",
+        ["hotel_id", "checkin", "checkout"]
+      ),
+    ],
     pricing_notes: [
-      "Global partner inventory (RollingGo) does not include Bitvoya luxury membership privileges (breakfast/credits/upgrades) unless explicitly stated in a room's meal plan.",
-      "Booking URLs carry Bitvoya partner attribution; guests complete checkout on the partner booking page.",
+      "Standard global inventory on Bitvoya does not include Bitvoya VIP membership privileges (hotel credits/upgrades) unless breakfast is included in the selected room rate.",
+      ...(budgetRelaxed && inBudgetCount === 0
+        ? [`No nearby hotels under ¥${maxPriceCny}/night were available; results include the closest lowest-priced nearby alternatives.`]
+        : []),
     ],
     data: {
-      provider: "rollinggo",
+      provider: "global",
       node,
       query: {
         place,
@@ -202,9 +307,12 @@ export async function searchGlobalHotels(rgClient, args = {}) {
         adults,
         language,
         currency,
+        max_price_per_night: maxPriceCny,
       },
+      budget_relaxed: budgetRelaxed,
+      within_budget_count: inBudgetCount,
       count: hotels.length,
-      next_page_token: raw.nextPageToken || null,
+      next_page_token: nextPageToken,
       results: hotels,
     },
   });
@@ -255,9 +363,9 @@ export async function getGlobalHotelDetail(rgClient, args = {}) {
       tool: "get_global_hotel_detail",
       status: "not_found",
       intent: "global_hotel_detail",
-      summary: "Provide either hotel_id (e.g. rg:537) or hotel_name.",
+      summary: "Provide either hotel_id (e.g. rg-537) or hotel_name.",
       warnings: ["Missing hotel_id and hotel_name."],
-      data: { provider: "rollinggo", found: false },
+      data: { provider: "global", found: false },
     });
   }
 
@@ -310,12 +418,12 @@ export async function getGlobalHotelDetail(rgClient, args = {}) {
       tool: "get_global_hotel_detail",
       status: "not_found",
       intent: "global_hotel_detail",
-      summary: `Could not load global partner hotel details for "${args.hotel_id || hotelName}".`,
-      data: { provider: "rollinggo", found: false },
+      summary: `Could not load hotel details for "${args.hotel_id || hotelName}".`,
+      data: { provider: "global", found: false },
     });
   }
 
-  const prefixedId = resolvedNumericId ? `rg:${resolvedNumericId}` : String(args.hotel_id || "");
+  const prefixedId = resolvedNumericId ? `rg-${resolvedNumericId}` : String(args.hotel_id || "");
   const nights = checkin && checkout ? computeNights(checkin, checkout) : 1;
   const compacted = detailRaw
     ? compactRoomRatePlans(detailRaw.roomRatePlans, {
@@ -328,20 +436,17 @@ export async function getGlobalHotelDetail(rgClient, args = {}) {
     : null;
 
   const node = detailRes?.node || staticRes?.node || rgClient.getNode();
-  const bookingUrl = ensureBookingUrlAttribution(detailRaw?.bookingUrl, {
+  const bitvoyaUrl = buildBitvoyaGlobalHotelUrl({
     hotelId: resolvedNumericId,
-    node,
     checkin,
     checkout,
     adults,
     roomCount,
-    children: childAges.length,
-    clientId: rgClient.getClientId(),
   });
 
   const hotelBlock = {
     hotel_id: prefixedId,
-    provider: "rollinggo",
+    provider: "global",
     provider_hotel_id: resolvedNumericId,
     hotel_name: detailRaw?.name || staticInfo?.name || hotelName,
     hotel_name_en: detailRaw?.nameEn || staticInfo?.name || null,
@@ -357,7 +462,8 @@ export async function getGlobalHotelDetail(rgClient, args = {}) {
     images: staticInfo?.images ?? [],
     facilities: staticInfo?.facilities ?? [],
     tags: staticInfo?.tags ?? [],
-    booking_url: bookingUrl,
+    hotel_url: bitvoyaUrl,
+    booking_url: bitvoyaUrl,
   };
 
   return buildAgenticToolResult({
@@ -366,7 +472,7 @@ export async function getGlobalHotelDetail(rgClient, args = {}) {
     intent: includeRates ? "global_hotel_rooms_and_detail" : "global_hotel_detail",
     summary: includeRates
       ? `${hotelBlock.hotel_name || prefixedId}: returned ${compacted?.returned_room_count ?? 0} room group(s) (compacted from ${compacted?.raw_plan_count ?? 0} live plans) for ${checkin} to ${checkout}.`
-      : `Loaded static hotel profile for ${hotelBlock.hotel_name || prefixedId}. Provide checkin and checkout dates to inspect live rooms and rates.`,
+      : `Loaded hotel profile for ${hotelBlock.hotel_name || prefixedId}. Provide checkin and checkout dates to inspect live rooms and rates.`,
     entity_refs: buildEntityRefs({
       hotel_ids: prefixedId ? [prefixedId] : [],
       rate_ids: (compacted?.rooms || [])
@@ -384,7 +490,7 @@ export async function getGlobalHotelDetail(rgClient, args = {}) {
             ),
             buildNextTool(
               "create_global_booking_handoff",
-              "Return the partner booking URL (or payment URL when enabled) so the traveler can complete checkout safely.",
+              "Return the Bitvoya hotel checkout link (or direct payment URL when booking info is provided).",
               ["hotel_id", "checkin", "checkout"]
             ),
           ]
@@ -396,15 +502,16 @@ export async function getGlobalHotelDetail(rgClient, args = {}) {
             ),
           ],
     pricing_notes: [
-      "Rates include taxes as quoted by RollingGo. Native currency is always preserved alongside an estimated CNY equivalent.",
-      "Global partner hotels do not include Bitvoya luxury member perks unless explicitly shown in the rate plan.",
+      "Rates include taxes. Native currency is always preserved alongside an estimated CNY total.",
+      "Standard global inventory does not carry Bitvoya VIP member perks unless breakfast is explicitly included in the selected rate.",
     ],
     data: {
-      provider: "rollinggo",
+      provider: "global",
       node,
       hotel: hotelBlock,
       stay: checkin && checkout ? { checkin, checkout, nights, room_count: roomCount, adults, child_ages: childAges } : null,
-      booking_url: bookingUrl,
+      hotel_url: bitvoyaUrl,
+      booking_url: bitvoyaUrl,
       rates: compacted,
     },
   });
@@ -420,8 +527,8 @@ export async function quoteGlobalHotelRate(rgClient, args = {}) {
       tool: "quote_global_hotel_rate",
       status: "not_found",
       intent: "global_hotel_rate_quote",
-      summary: "hotel_id (rg:<id>), rate_plan_id, checkin, and checkout are required to confirm a rate.",
-      data: { provider: "rollinggo", confirmed: false },
+      summary: "hotel_id (rg-<id>), rate_plan_id, checkin, and checkout are required to confirm a rate.",
+      data: { provider: "global", confirmed: false },
     });
   }
 
@@ -433,7 +540,6 @@ export async function quoteGlobalHotelRate(rgClient, args = {}) {
   const language = normalizeRollingGoLanguage(args.language || "en");
   const currency = normalizeRollingGoCurrency(args.currency, language === "ZH" ? "CNY" : "USD");
 
-  // RollingGo live schema strictly requires occupancyDetails[].roomNum (1..numOfRooms).
   const occupancyDetails = Array.from({ length: numOfRooms }, (_, idx) => ({
     roomNum: idx + 1,
     adultCount: adults,
@@ -460,44 +566,42 @@ export async function quoteGlobalHotelRate(rgClient, args = {}) {
       status: "not_found",
       intent: "global_hotel_rate_quote",
       summary: quote.message || "Rate could not be confirmed; availability or price may have changed.",
-      warnings: [quote.message || "RollingGo price confirmation failed."],
-      data: { provider: "rollinggo", confirmed: false, quote },
+      warnings: [quote.message || "Price confirmation failed."],
+      data: { provider: "global", confirmed: false, quote },
     });
   }
 
-  const bookingUrl = ensureBookingUrlAttribution(null, {
+  const bitvoyaUrl = buildBitvoyaGlobalHotelUrl({
     hotelId: parsedId.numericId,
-    node,
     checkin,
     checkout,
     adults,
     roomCount: numOfRooms,
-    children: childAges.length,
-    clientId: rgClient.getClientId(),
   });
 
   return buildAgenticToolResult({
     tool: "quote_global_hotel_rate",
     status: "ok",
     intent: "global_hotel_rate_quote",
-    summary: `Rate confirmed for ${quote.hotel_name || parsedId.prefixedId} (${quote.room_name || "room"}): ${quote.total_price} ${quote.currency} total. Locked for 30 minutes (reference ${quote.reference_no}).`,
+    summary: `Rate confirmed for ${quote.hotel_name || `rg-${parsedId.numericId}`} (${quote.room_name || "room"}): ${quote.total_price} ${quote.currency} total (≈ ¥${quote.total_cny}). Locked for 30 minutes (reference ${quote.reference_no}).`,
     entity_refs: buildEntityRefs({
-      hotel_ids: [parsedId.prefixedId],
+      hotel_ids: [`rg-${parsedId.numericId}`],
       rate_ids: [ratePlanId],
     }),
     recommended_next_tools: [
       buildNextTool(
         "create_global_booking_handoff",
-        "Generate the secure checkout / partner booking link for the traveler.",
+        "Generate the Bitvoya checkout link or hosted payment URL for the traveler.",
         ["hotel_id", "checkin", "checkout"]
       ),
     ],
     data: {
-      provider: "rollinggo",
+      provider: "global",
       node,
       confirmed: true,
-      quote,
-      booking_url: bookingUrl,
+      quote: { ...quote, hotel_id: `rg-${parsedId.numericId}` },
+      hotel_url: bitvoyaUrl,
+      booking_url: bitvoyaUrl,
     },
   });
 }
@@ -510,103 +614,73 @@ export async function createGlobalBookingHandoff(rgClient, config, args = {}) {
   const adults = Math.max(1, Math.min(8, Number(args.adult_num || args.adults) || 2));
   const roomCount = Math.max(1, Math.min(5, Number(args.room_count) || 1));
 
-  const bookingUrl = ensureBookingUrlAttribution(args.booking_url, {
+  const bitvoyaHotelUrl = buildBitvoyaGlobalHotelUrl({
     hotelId: parsedId?.numericId,
-    node: rgClient.getNode(),
     checkin,
     checkout,
     adults,
     roomCount,
-    clientId: rgClient.getClientId(),
   });
 
-  // Phase 6A (default): Zero-risk attributed partner redirect URL.
-  // Avoids mixing multiple end-users' orders inside Bitvoya's fixed RollingGo service account.
-  if (mode !== "order_payment_url") {
-    if (!bookingUrl) {
-      return buildAgenticToolResult({
-        tool: "create_global_booking_handoff",
-        status: "not_found",
-        intent: "global_booking_handoff",
-        summary: "Provide hotel_id (rg:<id>) or booking_url to build a partner booking handoff link.",
-        data: { provider: "rollinggo", mode: "redirect_url", handoff_ready: false },
-      });
-    }
-
-    return buildAgenticToolResult({
-      tool: "create_global_booking_handoff",
-      status: "ok",
-      intent: "global_booking_handoff",
-      summary:
-        "Partner checkout link ready. Share checkout_url with the traveler to review the room and complete payment directly on RollingGo (card details are never collected in chat).",
-      entity_refs: buildEntityRefs({
-        hotel_ids: parsedId ? [parsedId.prefixedId] : [],
-      }),
-      data: {
-        provider: "rollinggo",
-        mode: "redirect_url",
-        handoff_ready: true,
-        hotel_id: parsedId?.prefixedId || null,
-        reference_no: args.reference_no || null,
-        checkout_url: bookingUrl,
-        booking_url: bookingUrl,
-        payment_method: "partner_hosted_checkout",
-        instructions:
-          "Open checkout_url in a browser to complete guest details and payment on RollingGo (Alipay, WeChat Pay, or card).",
-      },
-    });
-  }
-
-  // Phase 6B (opt-in): Create RollingGo order and return Dida hosted paymentUrl.
+  // If full booking payload (reference_no + contact + guest_list) is provided AND order_payment_url
+  // mode is active, create the order directly and return the hosted payment cashier URL.
   const referenceNo = String(args.reference_no || "").trim();
   const contact = args.contact;
   const guestList = args.guest_list;
-  if (!referenceNo || !contact?.first_name || !contact?.last_name || !Array.isArray(guestList) || guestList.length === 0) {
-    return buildAgenticToolResult({
-      tool: "create_global_booking_handoff",
-      status: "not_found",
-      intent: "global_booking_handoff",
-      summary:
-        "order_payment_url mode requires reference_no (from quote_global_hotel_rate), contact (first_name, last_name, phone/email), and guest_list.",
-      data: { provider: "rollinggo", mode: "order_payment_url", handoff_ready: false, fallback_booking_url: bookingUrl },
-    });
+  const hasBookingPayload =
+    Boolean(referenceNo && contact?.first_name && contact?.last_name && Array.isArray(guestList) && guestList.length > 0);
+
+  if (mode === "order_payment_url" && hasBookingPayload) {
+    const upstreamArgs = {
+      referenceNo,
+      contact: {
+        firstName: String(contact.first_name).trim(),
+        lastName: String(contact.last_name).trim(),
+        ...(contact.phone ? { phone: String(contact.phone).trim() } : {}),
+        ...(contact.email ? { email: String(contact.email).trim() } : {}),
+      },
+      guestList: guestList.map((room, idx) => ({
+        roomNum: Number(room.room_num) || idx + 1,
+        guestInfo: (Array.isArray(room.guests) ? room.guests : []).map((g) => ({
+          firstName: String(g.first_name).trim(),
+          lastName: String(g.last_name).trim(),
+          isAdult: g.is_adult !== false,
+          ...(g.is_adult === false && Number.isInteger(Number(g.age)) ? { age: Number(g.age) } : {}),
+        })),
+      })),
+      ...(args.customer_request ? { customerRequest: String(args.customer_request).trim() } : {}),
+    };
+
+    const { raw, isError } = await rgClient.createBookingWithPaymentUrl(upstreamArgs);
+    const bookingResult = raw?.bookingResult || null;
+    if (!isError && raw?.success && bookingResult?.paymentUrl) {
+      return buildAgenticToolResult({
+        tool: "create_global_booking_handoff",
+        status: "ok",
+        intent: "global_booking_handoff",
+        summary: `Order ${bookingResult.orderNo} created. Share payment_url with the traveler to complete payment safely in their browser.`,
+        data: {
+          provider: "global",
+          mode: "order_payment_url",
+          handoff_ready: true,
+          order_no: bookingResult.orderNo,
+          payment_type: bookingResult.paymentType || "URL",
+          payment_url: bookingResult.paymentUrl,
+          checkout_url: bookingResult.paymentUrl,
+          hotel_url: bitvoyaHotelUrl,
+        },
+      });
+    }
   }
 
-  const upstreamArgs = {
-    referenceNo,
-    contact: {
-      firstName: String(contact.first_name).trim(),
-      lastName: String(contact.last_name).trim(),
-      ...(contact.phone ? { phone: String(contact.phone).trim() } : {}),
-      ...(contact.email ? { email: String(contact.email).trim() } : {}),
-    },
-    guestList: guestList.map((room, idx) => ({
-      roomNum: Number(room.room_num) || idx + 1,
-      guestInfo: (Array.isArray(room.guests) ? room.guests : []).map((g) => ({
-        firstName: String(g.first_name).trim(),
-        lastName: String(g.last_name).trim(),
-        isAdult: g.is_adult !== false,
-        ...(g.is_adult === false && Number.isInteger(Number(g.age)) ? { age: Number(g.age) } : {}),
-      })),
-    })),
-    ...(args.customer_request ? { customerRequest: String(args.customer_request).trim() } : {}),
-  };
-
-  const { raw, isError } = await rgClient.createBookingWithPaymentUrl(upstreamArgs);
-  const bookingResult = raw?.bookingResult || null;
-  if (isError || !raw?.success || !bookingResult?.paymentUrl) {
+  // Default: hand off to Bitvoya's own native hotel & checkout page (/hotel/rg-<id>) — NEVER to an external OTA storefront!
+  if (!bitvoyaHotelUrl) {
     return buildAgenticToolResult({
       tool: "create_global_booking_handoff",
       status: "not_found",
       intent: "global_booking_handoff",
-      summary: raw?.message || "Could not create RollingGo booking order; fall back to booking_url.",
-      warnings: [raw?.message || "RollingGo booking creation failed."],
-      data: {
-        provider: "rollinggo",
-        mode: "order_payment_url",
-        handoff_ready: false,
-        fallback_booking_url: bookingUrl,
-      },
+      summary: "Provide hotel_id (rg-<id>) to build the Bitvoya checkout link.",
+      data: { provider: "global", mode: "bitvoya_native", handoff_ready: false },
     });
   }
 
@@ -614,16 +688,23 @@ export async function createGlobalBookingHandoff(rgClient, config, args = {}) {
     tool: "create_global_booking_handoff",
     status: "ok",
     intent: "global_booking_handoff",
-    summary: `RollingGo order ${bookingResult.orderNo} created. Share payment_url with the traveler to complete payment before the deadline.`,
+    summary:
+      "Bitvoya native booking link ready. Share checkout_url so the traveler can select their room and complete checkout directly on Bitvoya (card details are never collected in chat).",
+    entity_refs: buildEntityRefs({
+      hotel_ids: parsedId ? [`rg-${parsedId.numericId}`] : [],
+    }),
     data: {
-      provider: "rollinggo",
-      mode: "order_payment_url",
+      provider: "global",
+      mode: "bitvoya_native",
       handoff_ready: true,
-      order_no: bookingResult.orderNo,
-      payment_type: bookingResult.paymentType || "URL",
-      payment_url: bookingResult.paymentUrl,
-      checkout_url: bookingResult.paymentUrl,
-      fallback_booking_url: bookingUrl,
+      hotel_id: parsedId ? `rg-${parsedId.numericId}` : null,
+      reference_no: referenceNo || null,
+      checkout_url: bitvoyaHotelUrl,
+      hotel_url: bitvoyaHotelUrl,
+      booking_url: bitvoyaHotelUrl,
+      payment_method: "bitvoya_native_checkout",
+      instructions:
+        "Open checkout_url on Bitvoya to confirm room details, enter guest information, and proceed to secure payment.",
     },
   });
 }
