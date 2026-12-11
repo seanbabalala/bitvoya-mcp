@@ -172,6 +172,21 @@ export function loadConfig() {
       defaultRateLimit: intValue(fileEnv, "BITVOYA_MCP_DEFAULT_RATE_LIMIT", 4),
       maxRateLimit: intValue(fileEnv, "BITVOYA_MCP_MAX_RATE_LIMIT", 10),
     },
+    rollingGo: {
+      enabled: boolValue(fileEnv, "BITVOYA_MCP_ROLLINGGO_ENABLED", true),
+      node: enumValue(fileEnv, "BITVOYA_MCP_ROLLINGGO_NODE", "ai", ["cn", "ai"]),
+      bookingMode: enumValue(
+        fileEnv,
+        "BITVOYA_MCP_ROLLINGGO_BOOKING_MODE",
+        "redirect_url",
+        ["redirect_url", "order_payment_url"]
+      ),
+      searchTimeoutMs: intValue(fileEnv, "BITVOYA_MCP_ROLLINGGO_SEARCH_TIMEOUT_MS", 18000),
+      detailTimeoutMs: intValue(fileEnv, "BITVOYA_MCP_ROLLINGGO_DETAIL_TIMEOUT_MS", 25000),
+      tokenCacheTtlMs: intValue(fileEnv, "BITVOYA_MCP_ROLLINGGO_TOKEN_CACHE_TTL_MS", 300000),
+      tokenFile: envValue(fileEnv, "BITVOYA_MCP_ROLLINGGO_TOKEN_FILE", ""),
+      clientId: envValue(fileEnv, "BITVOYA_MCP_ROLLINGGO_CLIENT_ID", "SYC3640"),
+    },
   };
 
   if (!config.db.user || !config.db.password) {
@@ -235,5 +250,12 @@ export function summarizeConfig(config) {
       cardEncryptionKeyConfigured: Boolean(config.store.cardEncryptionKey),
     },
     limits: config.limits,
+    rollingGo: {
+      enabled: config.rollingGo.enabled,
+      node: config.rollingGo.node,
+      bookingMode: config.rollingGo.bookingMode,
+      clientId: config.rollingGo.clientId,
+      tokenFileConfigured: Boolean(config.rollingGo.tokenFile),
+    },
   };
 }

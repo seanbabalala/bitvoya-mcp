@@ -17,6 +17,13 @@ import { clampInteger, clampLimit } from "./format.mjs";
 import { startRemoteServer } from "./remote-server.mjs";
 import { RESULT_DETAIL_LEVELS, shapeToolPayload } from "./result-shaping.mjs";
 import { createRuntimeStore } from "./runtime-store.mjs";
+import { createRollingGoClient } from "./rollinggo-client.mjs";
+import {
+  createGlobalBookingHandoff,
+  getGlobalHotelDetail,
+  quoteGlobalHotelRate,
+  searchGlobalHotels,
+} from "./tools/rollinggo.mjs";
 import {
   attachBookingCard,
   createBookingPaymentSession,
@@ -57,6 +64,7 @@ const authDb = createDb(config, {
   poolKey: "bitvoya-mcp-auth",
 });
 const api = createBitvoyaApi(config);
+const rollingGo = createRollingGoClient(config);
 const authProfile = getServerAuthProfile(config);
 const store = createRuntimeStore(config);
 const bookingExecutionMode = config.bookingExecution.mode;
@@ -81,10 +89,11 @@ function buildRelativeDateInstruction(today = currentServerLocalDate()) {
 
 function buildServerInstructions(today = currentServerLocalDate()) {
   return [
-    "Bitvoya is a luxury hotel booking service with member benefits (breakfast, credits, upgrades) attached to many rates.",
+    "Bitvoya is a luxury hotel booking service with member benefits (breakfast, credits, upgrades) attached to many rates, plus global partner hotel coverage (via RollingGo) for standard/midscale properties, airport/station/landmark POI searches, and destinations outside Bitvoya's curated luxury catalog.",
     `Today is ${today} (${serverLocalTimeZone}). Resolve relative dates against it and pass check-in and check-out as YYYY-MM-DD.`,
-    "Usual flow: start_hotel_search (or search_hotels with city_name) for a shortlist, get_hotel_detail for one property, get_hotel_rooms for live rates on fixed dates, then create_booking, which returns a secure Bitvoya handoff link. Card details are never collected in chat.",
-    "Search prices are early supplier signals; quote display_total_cny from get_hotel_rooms as the payable total.",
+    "Usual flow for Bitvoya luxury properties: start_hotel_search (or search_hotels with city_name) for a shortlist, get_hotel_detail for one property, get_hotel_rooms for live rates on fixed dates, then create_booking, which returns a secure Bitvoya handoff link. Card details are never collected in chat.",
+    "When the traveler asks for budget/standard hotels, proximity to an airport/station/landmark, or a destination/property not covered in Bitvoya's luxury catalog, call search_global_hotels (results use rg:<id> hotel IDs), get_global_hotel_detail for live compacted room plans, quote_global_hotel_rate to lock a rate for 30 minutes, and create_global_booking_handoff for the partner checkout URL.",
+    "Search prices are early supplier signals; quote display_total_cny from get_hotel_rooms (or native currency + total_cny from get_global_hotel_detail) as the payable total.",
     "Discovery results default to detail=brief, which keeps each fact once. Pass detail=full when every field is needed.",
   ].join("\n");
 }
@@ -103,6 +112,8 @@ const UNSHAPED_TOOLS = new Set([
   "submit_booking_intent",
   "create_booking_payment_session",
   "refresh_booking_state",
+  "quote_global_hotel_rate",
+  "create_global_booking_handoff",
 ]);
 let authAuditEnabled = true;
 const serverInfo = {
@@ -2363,6 +2374,149 @@ server.registerTool(
 
     return asTextResult(payload);
   }
+);
+
+server.registerTool(
+  "search_global_hotels",
+  agenticReadTool({
+    description:
+      `Search worldwide partner hotel inventory (RollingGo/Dida) covering standard, midscale, budget, and luxury hotels, plus precise POI distance search (airports, train/subway stations, attractions). Use when Bitvoya's curated luxury catalog has no match, when the traveler wants budget/standard options, or when searching around a specific landmark/airport. Returned hotels use rg:<id> IDs and do not carry Bitvoya luxury member perks. ${relativeDateInstruction}`,
+    inputSchema: {
+      place: z
+        .string()
+        .min(1)
+        .describe("Location, city, airport, station, landmark, or specific hotel name. Include city/country for disambiguation when helpful."),
+      place_type: z
+        .enum([
+          "city",
+          "airport",
+          "point_of_interest",
+          "train_station",
+          "subway_station",
+          "hotel",
+          "district/county",
+          "detailed address",
+        ])
+        .optional()
+        .describe("Kind of place being searched (default city). Use airport/point_of_interest/train_station/subway_station for proximity queries."),
+      origin_query: z
+        .string()
+        .optional()
+        .describe("Concise one-sentence summary of the traveler's intent."),
+      checkin: z.string().optional().describe("Check-in date YYYY-MM-DD."),
+      checkout: z.string().optional().describe("Check-out date YYYY-MM-DD."),
+      adult_num: z.number().int().min(1).max(8).optional().describe("Adults per room (default 2)."),
+      distance_in_meter: z
+        .number()
+        .int()
+        .min(100)
+        .max(50000)
+        .optional()
+        .describe("Max straight-line distance in meters for POI/airport searches (default 2000)."),
+      star_ratings: z
+        .array(z.number().min(0).max(5))
+        .optional()
+        .describe("Star rating range or values between 0.0 and 5.0 (e.g. [3.0, 5.0])."),
+      required_tags: z.array(z.string()).optional().describe("Hard facility/feature filter tags."),
+      preferred_brands: z.array(z.string()).optional().describe("Preferred hotel chain brands."),
+      max_price_per_night: z.number().positive().optional().describe("Optional max nightly budget ceiling."),
+      language: z.string().optional().describe("Preferred display language (zh-CN, en, ja)."),
+      currency: z.string().optional().describe("Preferred currency code (CNY, USD, EUR, JPY, HKD, SGD, etc.)."),
+      limit: z.number().int().min(1).max(10).optional().describe("Number of hotels to return (1-10, default 6)."),
+      next_page_token: z.string().optional().describe("Pagination cursor returned by a previous search_global_hotels call."),
+      detail: resultDetailSchema,
+    },
+  }),
+  async (args) => asTextResult(await searchGlobalHotels(rollingGo, args))
+);
+
+server.registerTool(
+  "get_global_hotel_detail",
+  agenticReadTool({
+    description:
+      `Fetch static hotel details (address, facilities, images, policies) and compacted live room rate plans (with room area, window, WiFi, breakfast, cancellation policy, and CNY + native prices) for a global partner hotel (rg:<id> or hotel_name). ${relativeDateInstruction}`,
+    inputSchema: {
+      hotel_id: z.string().optional().describe("RollingGo hotel ID prefixed with rg: (e.g. rg:537)."),
+      hotel_name: z.string().optional().describe("Hotel name lookup when rg:<id> is not known."),
+      checkin: z.string().optional().describe("Check-in date YYYY-MM-DD to fetch live rooms & rates."),
+      checkout: z.string().optional().describe("Check-out date YYYY-MM-DD to fetch live rooms & rates."),
+      room_count: z.number().int().min(1).max(5).optional().describe("Number of rooms (default 1)."),
+      adult_num: z.number().int().min(1).max(8).optional().describe("Adults per room (default 2)."),
+      child_ages: z.array(z.number().int().min(0).max(17)).optional().describe("Children ages array."),
+      include_rates: z.boolean().optional().describe("Whether to include live room rate plans when dates are provided (default true)."),
+      room_limit: z.number().int().min(1).max(12).optional().describe("Max room groups to return (default 8)."),
+      rate_limit_per_room: z.number().int().min(1).max(5).optional().describe("Max representative rate plans per room (default 3)."),
+      language: z.string().optional().describe("Preferred language (zh-CN, en, ja)."),
+      currency: z.string().optional().describe("Preferred currency code (CNY, USD, etc.)."),
+      detail: resultDetailSchema,
+    },
+  }),
+  async (args) => asTextResult(await getGlobalHotelDetail(rollingGo, args))
+);
+
+server.registerTool(
+  "quote_global_hotel_rate",
+  agenticReadTool({
+    description:
+      `Verify live availability and lock a global partner hotel's rate_plan_id for 30 minutes, returning a non-binding reference_no and confirmed tax-inclusive total price. ${relativeDateInstruction}`,
+    inputSchema: {
+      hotel_id: z.string().min(1).describe("RollingGo hotel ID (e.g. rg:537)."),
+      rate_plan_id: z.string().min(1).describe("rate_plan_id returned by get_global_hotel_detail."),
+      checkin: z.string().min(1).describe("Check-in date YYYY-MM-DD."),
+      checkout: z.string().min(1).describe("Check-out date YYYY-MM-DD."),
+      room_count: z.number().int().min(1).max(5).optional().describe("Number of rooms (default 1)."),
+      adult_num: z.number().int().min(1).max(8).optional().describe("Adults per room (default 2)."),
+      child_ages: z.array(z.number().int().min(0).max(17)).optional().describe("Children ages array."),
+      language: z.string().optional().describe("Preferred language (zh-CN, en, ja)."),
+      currency: z.string().optional().describe("Preferred currency code (CNY, USD, etc.)."),
+    },
+  }),
+  async (args) => asTextResult(await quoteGlobalHotelRate(rollingGo, args))
+);
+
+server.registerTool(
+  "create_global_booking_handoff",
+  {
+    description:
+      "Return the secure partner checkout URL for a RollingGo global hotel so the traveler can complete payment in their browser (card details are never collected in chat). In default redirect_url mode, returns an attributed partner booking link; when order_payment_url mode is enabled, creates the order from a locked reference_no and returns the hosted payment URL.",
+    inputSchema: {
+      hotel_id: z.string().optional().describe("RollingGo hotel ID (e.g. rg:537)."),
+      booking_url: z.string().optional().describe("Optional booking_url previously returned by search_global_hotels or get_global_hotel_detail."),
+      reference_no: z.string().optional().describe("30-minute locked reference_no from quote_global_hotel_rate (required in order_payment_url mode)."),
+      checkin: z.string().optional().describe("Check-in date YYYY-MM-DD."),
+      checkout: z.string().optional().describe("Check-out date YYYY-MM-DD."),
+      room_count: z.number().int().min(1).max(5).optional().describe("Number of rooms (default 1)."),
+      adult_num: z.number().int().min(1).max(8).optional().describe("Adults per room (default 2)."),
+      contact: z
+        .object({
+          first_name: z.string().min(1),
+          last_name: z.string().min(1),
+          phone: z.string().optional(),
+          email: z.string().optional(),
+        })
+        .optional()
+        .describe("Contact details (only required when order_payment_url mode is enabled)."),
+      guest_list: z
+        .array(
+          z.object({
+            room_num: z.number().int().min(1).optional(),
+            guests: z.array(
+              z.object({
+                first_name: z.string().min(1),
+                last_name: z.string().min(1),
+                is_adult: z.boolean().optional(),
+                age: z.number().int().min(0).max(17).optional(),
+              })
+            ),
+          })
+        )
+        .optional()
+        .describe("Guest roster per room (only required when order_payment_url mode is enabled)."),
+      customer_request: z.string().optional().describe("Optional special room request."),
+    },
+    outputSchema: agenticToolOutputSchema,
+  },
+  async (args) => asTextResult(await createGlobalBookingHandoff(rollingGo, config, args))
 );
 
 }

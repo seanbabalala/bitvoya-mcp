@@ -222,6 +222,22 @@ const TOOL_AUTHORIZATION_POLICIES = {
     exposure: "internal",
     allowed_actor_types: INTERNAL_EXECUTOR_ACTOR_TYPES,
   },
+  search_global_hotels: {
+    required_scopes: [MCP_SCOPE.INVENTORY_READ],
+    exposure: "public",
+  },
+  get_global_hotel_detail: {
+    required_scopes: [MCP_SCOPE.INVENTORY_READ],
+    exposure: "public",
+  },
+  quote_global_hotel_rate: {
+    required_scopes: [MCP_SCOPE.INVENTORY_READ],
+    exposure: "public",
+  },
+  create_global_booking_handoff: {
+    required_scopes: [MCP_SCOPE.INVENTORY_READ, MCP_SCOPE.QUOTE_WRITE],
+    exposure: "public",
+  },
 };
 
 export function normalizeScopeList(scopes) {
