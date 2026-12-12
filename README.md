@@ -14,6 +14,18 @@
 </p>
 
 <p align="center">
+  <a href="https://glama.ai/mcp/servers/seanbabalala/bitvoya-mcp">
+    <img width="380" height="200" src="https://glama.ai/mcp/servers/seanbabalala/bitvoya-mcp/badge" alt="Bitvoya MCP server on Glama" />
+  </a>
+</p>
+
+<p align="center">
+  <a href="https://glama.ai/mcp/connectors/com.bitvoya/bitvoya-mcp">
+    <img src="https://glama.ai/mcp/connectors/com.bitvoya/bitvoya-mcp/badges/score.svg" alt="Bitvoya MCP connector score on Glama" />
+  </a>
+</p>
+
+<p align="center">
   <strong>Luxury hotel intelligence and secure checkout handoff for AI travel agents.</strong>
 </p>
 
@@ -33,7 +45,14 @@
   <a href="server.json"><strong>server.json</strong></a>
 </p>
 
-> Public users connect to the hosted endpoint `https://bitvoya.com/api/mcp` with a Bitvoya-issued agent key from `Dashboard -> Connect Agent`. No self-hosting is required for normal usage.
+> Public users connect to the hosted endpoint `https://www.bitvoya.com/api/mcp` with a Bitvoya-issued agent key from `Dashboard -> Connect Agent`. No self-hosting is required for normal usage.
+
+## Inspect & Try on Glama
+
+Bitvoya MCP is listed on Glama as both an open-source MCP server and a hosted remote connector:
+
+- Browse tools, license metadata, and quality score on the [Glama MCP Server listing](https://glama.ai/mcp/servers/seanbabalala/bitvoya-mcp) or the [Glama Remote Connector listing](https://glama.ai/mcp/connectors/com.bitvoya/bitvoya-mcp)
+- Test tools online before connecting your client using [MCP Inspector](https://glama.ai/mcp/inspector)
 
 ## Why Bitvoya MCP
 
