@@ -13,6 +13,8 @@
   <img src="https://img.shields.io/badge/Recommended-Claude_4.6_%7C_GPT--5.4-1D4ED8?style=for-the-badge" alt="Recommended Models" />
 </p>
 
+[![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-seanbabalala-bitvoya-mcp-b85dd77f/badge.svg)](https://www.tensorblock.co/mcp/servers/github-seanbabalala-bitvoya-mcp-b85dd77f)
+
 <p align="center">
   <a href="https://glama.ai/mcp/servers/seanbabalala/bitvoya-mcp">
     <img width="380" height="200" src="https://glama.ai/mcp/servers/seanbabalala/bitvoya-mcp/badge" alt="Bitvoya MCP server on Glama" />
